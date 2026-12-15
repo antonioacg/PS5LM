@@ -1,8 +1,8 @@
 --- a/common/common.h
 +++ b/common/common.h
-@@ -675,6 +675,10 @@
-     std::string cache_disk_dir  = "";    // optional SSD directory for overflowing / low-VRAM prompt cache
+@@ -676,6 +676,10 @@
      int32_t cache_disk_mib      = 4096;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
+     int32_t cache_disk_presave_ms = 0;   // idle ms before non-destructive pre-save to disk cache (0 = disabled)
  
 +    // optional directory that keeps the system/tools prefix state across restarts
 +    std::string sys_cache_dir   = "";
@@ -13,9 +13,9 @@
      std::string server_connect_code = "";
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1729,6 +1729,20 @@
+@@ -1739,6 +1739,20 @@
          }
-     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+     ).set_env("LLAMA_ARG_CACHE_DISK_PRESAVE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
      add_opt(common_arg(
 +        {"--sys-cache-dir"}, "DIR",
 +        "directory that keeps the system/tools prefix state across restarts (default: disabled)",
@@ -36,8 +36,8 @@
          "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -161,6 +161,48 @@
-     bool ensure_disk_free_space(size_t incoming_bytes);
+@@ -669,6 +669,48 @@
+     server_prompt_cache_metrics     metrics_;
  };
  
 +// the system/tools prefix state, kept on disk so a restart does not lose it

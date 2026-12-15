@@ -46,8 +46,9 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
 index ca6bcb296..1cdb392c4 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1,5 +1,9 @@
- #include "ggml-vulkan-common.h"
+@@ -3,6 +3,10 @@
+ #include <atomic>
+ #include <chrono>
  
 +#define GGML_COMMON_DECL_CPP
 +#define GGML_COMMON_IMPL_CPP

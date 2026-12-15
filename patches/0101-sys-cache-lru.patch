@@ -247,14 +247,14 @@
  }
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -3,6 +3,7 @@
- #include "server-common.h"
- #include "server-task.h"
- 
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <functional>
 +#include <filesystem>
  #include <list>
  #include <memory>
- #include <vector>
+ #include <mutex>
 @@ -172,10 +173,13 @@
      size_t   size_dft = 0;
      uint64_t hash_seq = 0;
