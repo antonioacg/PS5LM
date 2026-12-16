@@ -1,8 +1,8 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 1be1008..a95f952 100644
+index cb35dec..96feb74 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -693,7 +693,9 @@ struct llama_moe_cache::impl {
+@@ -717,7 +717,9 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -13,7 +13,7 @@ index 1be1008..a95f952 100644
          cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
          if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
              trace = fopen(path, "wb");
-@@ -702,13 +704,28 @@ struct llama_moe_cache::impl {
+@@ -726,13 +728,28 @@ struct llama_moe_cache::impl {
              }
              write_trace_header(split_sum);
          }
@@ -45,8 +45,8 @@ index 1be1008..a95f952 100644
              while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                  g.n_slots++;
              }
-@@ -1062,15 +1079,42 @@ struct llama_moe_cache::impl {
-         return res;
+@@ -1173,15 +1190,42 @@ struct llama_moe_cache::impl {
+         return alloc_size_raw(g.ref, ggml_backend_buft_get_alignment(devices[g.id].buft), n_slots, n_zero);
      }
  
 -    // the smallest cache size, in MiB as --moe-cache-mib takes it, that gives each group the slots of a ubatch of n_tokens tokens

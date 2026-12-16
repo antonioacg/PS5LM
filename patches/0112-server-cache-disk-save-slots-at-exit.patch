@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b251d3b..cf6fb67 100644
+index b99e5c6..3332a4c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1457,6 +1457,48 @@ public:
+@@ -1478,6 +1478,50 @@ public:
          metrics.reset_bucket();
      }
  
@@ -28,6 +28,8 @@ index b251d3b..cf6fb67 100644
 +                continue;
 +            }
 +            const int64_t t_start = ggml_time_us();
++            // the draft's deferred catch-up first, as prompt_save() does (0048)
++            common_speculative_flush(spec.get(), slot.id);
 +            std::vector<uint8_t> data_spec;
 +            if (spec) {
 +                common_speculative_get_state(spec.get(), slot.id, data_spec);
@@ -51,7 +53,7 @@ index b251d3b..cf6fb67 100644
  private:
      // note: accessing these fields outside of this class is not thread-safe
      // use server_context methods instead
-@@ -6482,6 +6524,7 @@ bool server_context::load_model(common_params & params) {
+@@ -6520,6 +6564,7 @@ bool server_context::load_model(common_params & params) {
  void server_context::start_loop() {
      auto & params = impl->params_base;
      impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
