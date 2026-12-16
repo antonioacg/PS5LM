@@ -23,6 +23,8 @@ Cherry-picked from ggml-org/llama.cpp d820375bd384e53ccbe9b454620eb344b2c03556
 - src/llama-cparams.h: comment names the pin's fallback.
 - tests/test-backend-ops.cpp: same five cases, placed after the pin's F16
   conv_2d_dw cases (upstream's surrounding HTP cases are not in the pin).
+- src/llama-context.cpp (PS5LM, not upstream): LLAMA_PLE_CONV_DIRECT=0 turns
+  the direct conv off, for an A/B on the console.
 Vulkan: no change; it supports CONV_2D_DW for F32/F16 kernels only, so a
 BF16 kernel is placed on the CPU at the probe and the fallback is used.
 ---
@@ -159,13 +161,18 @@ index bcefc1e..bf78442 100644
  llama_context::llama_context(
          const llama_model & model,
                llama_context_params params) :
-@@ -346,6 +352,10 @@ llama_context::llama_context(
+@@ -346,6 +352,15 @@ llama_context::llama_context(
      cparams.fused_top_k_mask = true;
      cparams.auto_ftkm        = hparams.indexer_top_k > 0;
  
 +    // only the PLE conv uses it, skip the probe for the other models
 +    cparams.fused_conv_2d_dw = true;
 +    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
++    // PS5LM: LLAMA_PLE_CONV_DIRECT=0 keeps the old graph, to compare on the console (PS5_Vulkan#9)
++    if (const char * e = getenv("LLAMA_PLE_CONV_DIRECT"); e != nullptr && e[0] == '0' && e[1] == '\0') {
++        cparams.fused_conv_2d_dw = false;
++        cparams.auto_fcdw        = false;
++    }
 +
      // with causal attention, the batch size is limited by the context size
      cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
