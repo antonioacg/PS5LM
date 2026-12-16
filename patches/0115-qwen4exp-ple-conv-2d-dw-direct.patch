@@ -1,0 +1,309 @@
+From c53a0c61d6c26ee52770f7269ca0ddf563ef8b3f Mon Sep 17 00:00:00 2001
+From: Jeff Bolz <jbolz@nvidia.com>
+Date: Thu, 10 Dec 2026 05:41:40 +0000
+Subject: [PATCH] qwen4exp: use ggml_conv_2d_dw_direct for the PLE conv
+ (#34164)
+
+Register the direct depthwise conv as LLM_FUSED_OP_CONV_2D_DW;
+resolve_fused_ops checks where the scheduler places it, and the context
+falls back to the old graph if it is not on the layer's device.
+CPU and Metal accept BF16 kernels for conv_2d_dw; new test-backend-ops
+cases cover BF16, dilation and the PLE conv shape.
+
+Cherry-picked from ggml-org/llama.cpp d820375bd384e53ccbe9b454620eb344b2c03556
+(PR #34164) onto PS5LM's pin d2bceda plus its patches, adapted:
+- src/models/qwen4exp.cpp: the pin predates #33380 (im2col + mul_mat PLE
+  conv), so the fallback branch keeps the pin's sum of shifted copies
+  (unchanged, re-indented, model.layers[il].ple_conv1d read through `w`).
+  ple_conv1d stays 2D [kern, hc_dim]; reshape_4d to [kern, 1, 1, hc_dim]
+  gives the same kernel as upstream's 3D tensor.
+- ggml/src/ggml-cpu/ggml-cpu.cpp: hunk dropped. At the pin the CPU's
+  supports_op has no CONV_2D_DW case (default: true, any kernel type);
+  the ops.cpp hunk alone makes the CPU compute BF16 kernels.
+- src/llama-cparams.h: comment names the pin's fallback.
+- tests/test-backend-ops.cpp: same five cases, placed after the pin's F16
+  conv_2d_dw cases (upstream's surrounding HTP cases are not in the pin).
+Vulkan: no change; it supports CONV_2D_DW for F32/F16 kernels only, so a
+BF16 kernel is placed on the CPU at the probe and the fallback is used.
+---
+ ggml/src/ggml-cpu/ops.cpp                 |  5 +-
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  2 +-
+ ggml/src/ggml-metal/ggml-metal-device.m   |  2 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  2 +-
+ ggml/src/ggml-metal/kernels/conv.metal    | 24 +++++++++
+ src/llama-context.cpp                     | 15 ++++++
+ src/llama-cparams.h                       |  2 +
+ src/llama-graph.h                         |  1 +
+ src/models/qwen4exp.cpp                   | 59 ++++++++++++++---------
+ tests/test-backend-ops.cpp                |  7 +++
+ 10 files changed, 91 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f984f13..36ac4cb 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -7863,6 +7863,9 @@ static inline float ggml_conv_2d_dw_knl_f32(const char * data, int64_t i, ggml_t
+     if (type == GGML_TYPE_F16) {
+         return GGML_FP16_TO_FP32(((const ggml_fp16_t *)data)[i]);
+     }
++    if (type == GGML_TYPE_BF16) {
++        return GGML_BF16_TO_FP32(((const ggml_bf16_t *)data)[i]);
++    }
+     return ((const float *)data)[i];
+ }
+ 
+@@ -8014,7 +8017,7 @@ void ggml_compute_forward_conv_2d_dw(
+     p.dilation_x = dst->op_params[4];
+     p.dilation_y = dst->op_params[5];
+ 
+-    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16);
++    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16);
+     GGML_ASSERT(kernel->ne[3] == p.channels);
+     GGML_ASSERT(dst->ne[3] == p.batch);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index cd9e078..cdf86b2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2608,7 +2608,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduc
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw(ggml_metal_library_t lib, const ggml_tensor * op, bool tiled) {
+     assert(op->op == GGML_OP_CONV_2D_DW);
+ 
+-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
++    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->type         == GGML_TYPE_F32);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 2e08545..9c28b52 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1724,7 +1724,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_CONV_2D_DW:
+             return op->src[1]->type == GGML_TYPE_F32 &&
+                    op->type == GGML_TYPE_F32 &&
+-                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
++                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
+         case GGML_OP_UPSCALE:
+             return op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_POOL_1D:
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index a7a1ef6..2232802 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5144,7 +5144,7 @@ int ggml_metal_op_conv_2d_dw(ggml_metal_op_t ctx, int idx) {
+ 
+     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->type == GGML_TYPE_F32);
+-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
++    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
+ 
+     const int32_t s0 = ((const int32_t *) op->op_params)[0];
+     const int32_t s1 = ((const int32_t *) op->op_params)[1];
+diff --git a/ggml/src/ggml-metal/kernels/conv.metal b/ggml/src/ggml-metal/kernels/conv.metal
+index 9f9b6ed..02ed4ba 100644
+--- a/ggml/src/ggml-metal/kernels/conv.metal
++++ b/ggml/src/ggml-metal/kernels/conv.metal
+@@ -968,6 +968,18 @@ kernel void kernel_conv_2d_dw<half>(
+         uint3   tpitg[[thread_position_in_threadgroup]],
+         uint3     ntg[[threads_per_threadgroup]]);
+ 
++#if defined(GGML_METAL_HAS_BF16)
++template [[host_name("kernel_conv_2d_dw_bf16_f32")]]
++kernel void kernel_conv_2d_dw<bfloat>(
++        constant ggml_metal_kargs_conv_2d_dw & args,
++        device const char * weights,
++        device const char * src,
++        device       char * dst,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        uint3   tpitg[[thread_position_in_threadgroup]],
++        uint3     ntg[[threads_per_threadgroup]]);
++#endif
++
+ template [[host_name("kernel_conv_2d_dw_tiled_f32_f32")]]
+ kernel void kernel_conv_2d_dw_tiled<float>(
+         constant ggml_metal_kargs_conv_2d_dw & args,
+@@ -988,6 +1000,18 @@ kernel void kernel_conv_2d_dw_tiled<half>(
+         uint3   tpitg[[thread_position_in_threadgroup]],
+         uint3     ntg[[threads_per_threadgroup]]);
+ 
++#if defined(GGML_METAL_HAS_BF16)
++template [[host_name("kernel_conv_2d_dw_tiled_bf16_f32")]]
++kernel void kernel_conv_2d_dw_tiled<bfloat>(
++        constant ggml_metal_kargs_conv_2d_dw & args,
++        device const char * weights,
++        device const char * src,
++        device       char * dst,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        uint3   tpitg[[thread_position_in_threadgroup]],
++        uint3     ntg[[threads_per_threadgroup]]);
++#endif
++
+ template <typename T>
+ kernel void kernel_conv_3d(
+         constant ggml_metal_kargs_conv_3d & args,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bcefc1e..bf78442 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -169,6 +169,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
++    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
++    /*.name             =*/ "direct depthwise conv",
++    /*.n_tokens_per_seq =*/ 1,
++};
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -346,6 +352,10 @@ llama_context::llama_context(
+     cparams.fused_top_k_mask = true;
+     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+ 
++    // only the PLE conv uses it, skip the probe for the other models
++    cparams.fused_conv_2d_dw = true;
++    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
++
+     // with causal attention, the batch size is limited by the context size
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+ 
+@@ -762,6 +772,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
+         cparams.auto_ftkm = false;
+     }
++
++    if (cparams.auto_fcdw) {
++        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
++        cparams.auto_fcdw = false;
++    }
+ }
+ 
+ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index c93494f..56285fc 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -45,6 +45,8 @@ struct llama_cparams {
+     bool auto_fhc;
+     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+     bool auto_ftkm;
++    bool fused_conv_2d_dw;   // use the direct depthwise conv instead of the sum of shifted copies (qwen4exp PLE conv)
++    bool auto_fcdw;
+     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 598ca8c..d7cf22a 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -53,6 +53,7 @@ enum llm_fused_op {
+     LLM_FUSED_OP_DSV4_HC_COMB,
+     LLM_FUSED_OP_DSV4_HC_POST,
+     LLM_FUSED_OP_TOP_K_MASK,
++    LLM_FUSED_OP_CONV_2D_DW,
+ };
+ 
+ enum llm_ffn_op_type : int {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 80fb416..dbb6c56 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1796,8 +1796,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+             model.layers[il].ple_norm_conv);
+     normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, n_tokens);
+ 
+-    // depthwise causal conv, dilated by the n-gram size, as a sum of shifted copies
+-    // ggml_conv_1d_dw is documented as unreliable:
++    // depthwise causal conv, dilated by the n-gram size:
+     //   out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation]
+     // The history of the earlier ubatches is prepended, so a chunked prefill matches a single-shot one.
+     const int64_t kern = hparams.ple_conv_kernel;
+@@ -1813,30 +1812,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+             hist, hc_dim, il);
+ 
++    ggml_tensor * w = model.layers[il].ple_conv1d;
++
+     ggml_tensor * conv_out = nullptr;
+-    for (int64_t k = 0; k < kern; ++k) {
+-        // tap k reads (kern-1-k)*dilation positions back
+-        const int64_t start = hist - (kern - 1 - k) * dil;
+-
+-        ggml_tensor * shifted = ggml_cont(ctx0,
+-                ggml_transpose(ctx0,
+-                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+-                                padded->nb[1], padded->nb[2],
+-                                ggml_row_size(padded->type, start))));
+-
+-        // column k of the [kern, hc_dim] kernel is one weight per channel
+-        ggml_tensor * wk = ggml_cont(ctx0,
+-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+-                        model.layers[il].ple_conv1d->nb[1],
+-                        k * model.layers[il].ple_conv1d->nb[0]));
+-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+-        if (wk->type != GGML_TYPE_F32) {
+-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+-        }
++    if (cparams.fused_conv_2d_dw) {
++        // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
++        ggml_tensor * img = ggml_reshape_4d(ctx0, padded, padded->ne[0], 1, hc_dim, n_seqs);
++        ggml_tensor * knl = ggml_reshape_4d(ctx0, w, kern, 1, 1, hc_dim);
++        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx0, knl, img, 1, 1, 0, 0, dil, 1);
++        res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
++
++        // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
++        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
++    } else {
++        // some backends have no dilated depthwise conv for this kernel type, so they keep the sum of shifted copies
++        for (int64_t k = 0; k < kern; ++k) {
++            // tap k reads (kern-1-k)*dilation positions back
++            const int64_t start = hist - (kern - 1 - k) * dil;
++
++            ggml_tensor * shifted = ggml_cont(ctx0,
++                    ggml_transpose(ctx0,
++                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
++                                    padded->nb[1], padded->nb[2],
++                                    ggml_row_size(padded->type, start))));
++
++            // column k of the [kern, hc_dim] kernel is one weight per channel
++            ggml_tensor * wk = ggml_cont(ctx0,
++                    ggml_view_2d(ctx0, w, 1, hc_dim, w->nb[1], k * w->nb[0]));
++            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
++            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
++            if (wk->type != GGML_TYPE_F32) {
++                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
++            }
+ 
+-        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+-        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
++            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
++            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
++        }
+     }
+ 
+     conv_out = ggml_silu(ctx0, conv_out);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 91ff4c8..43cb646 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11373,6 +11373,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F16, 1, 0, 1, true));
+     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 2, 1, 1, false));
+     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 2, 1, 1, true));
++    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_BF16, 1, 0, 1, false));
++    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_BF16, 1, 0, 1, true));
++    // dilated kernel, as used by the qwen4exp PLE conv
++    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_BF16, 1, 0, 3, false));
++    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
++    // one-row images and a 4x1 kernel, the shape of the qwen4exp PLE conv
++    test_cases.emplace_back(new test_conv_2d_dw({41, 1, 64, 2}, {4, 1, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
+ 
+     // CONV_3D
+     auto calc_conv_output_size_3d = [](int64_t ins, int64_t ks, int s, int p, int d) -> int64_t {
+-- 
+2.56.1
+
