@@ -315,6 +315,18 @@ std::string take_request_file(const std::string & path) {
     return line.empty() ? std::string("-") : line;
 }
 
+// The same with the whole first line, spaces and all ("-" when it is empty).
+std::string take_request_line(const std::string & path) {
+    if (access(path.c_str(), F_OK) != 0) {
+        return {};
+    }
+    std::string line;
+    std::ifstream f(path);
+    std::getline(f, line);
+    unlink(path.c_str());
+    return line.empty() ? std::string("-") : line;
+}
+
 // Where the memory is: the title's direct-memory pool and its free part,
 // the flexible pool libc and the system libraries use, the CPU heap, and
 // what ggml says about each device (its GPU figure wraps once the unified
@@ -1662,6 +1674,9 @@ int main(int, char **) {
                 std::thread(probe_read, f).detach();
             } else if (!take_request_file(data_path("bench-memory")).empty()) {
                 std::thread(probe_memory, !models.running.empty()).detach();
+            } else if (std::string b = take_request_line(data_path("backend-ops")); !b.empty()) {
+                // llama.cpp's test-backend-ops on the console (probes.hpp), with no model loaded
+                probe_backend_ops(b == "-" ? std::string() : b, !models.running.empty());
             } else if (std::string q = take_request_file(data_path("search")); !q.empty()) {
                 market.search(q == "-" ? std::string() : q);  // a query typed on the PC
             }

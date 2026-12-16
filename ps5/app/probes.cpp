@@ -7,18 +7,23 @@
 #include "storage.hpp"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -358,6 +363,93 @@ void probe_memory(bool model_loaded) {
 #else
     (void) model_loaded;
 #endif
+}
+
+}  // namespace ps5lm
+
+// llama.cpp's tests/test-backend-ops.cpp; scripts/build-app.sh renames its main.
+int ps5lm_test_backend_ops_main(int argc, char ** argv);
+
+namespace ps5lm {
+
+namespace {
+
+std::atomic<bool> g_backend_ops_busy{ false };
+
+void * backend_ops_thread(void * arg) {
+    std::unique_ptr<std::vector<std::string>> words(static_cast<std::vector<std::string> *>(arg));
+    std::vector<char *> argv{ const_cast<char *>("test-backend-ops") };
+    std::string shown;
+    for (auto & w : *words) {
+        const size_t eq = w.find('=');
+        // NAME=VALUE words before the first argument set the environment
+        if (argv.size() == 1 && w[0] != '-' && eq != std::string::npos && eq > 0) {
+            setenv(w.substr(0, eq).c_str(), w.substr(eq + 1).c_str(), 1);
+            log_line("backend-ops: %s\n", w.c_str());
+            continue;
+        }
+        argv.push_back(w.data());
+        shown += " " + w;
+    }
+    log_line("backend-ops: start:%s\n", shown.c_str());
+    std::fflush(nullptr);
+    const auto t0 = std::chrono::steady_clock::now();
+    int rc = -1;
+    try {
+        rc = ps5lm_test_backend_ops_main((int) argv.size(), argv.data());
+    } catch (const std::exception & e) {
+        log_line("backend-ops: exception: %s\n", e.what());
+    } catch (...) {
+        log_line("backend-ops: unknown exception\n");
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fflush(nullptr);
+    log_line("backend-ops: exit %d after %.1f s (0: every test passed)\n", rc, s);
+    g_backend_ops_busy = false;
+    return nullptr;
+}
+
+}  // namespace
+
+void probe_backend_ops(std::string line, bool model_loaded) {
+    if (model_loaded) {
+        log_line("backend-ops: a model is loaded; unload it first (scripts/ps5lm-app.sh unload)\n");
+        return;
+    }
+    if (g_backend_ops_busy.exchange(true)) {
+        log_line("backend-ops: a run is still going; ask again after its exit line\n");
+        return;
+    }
+    auto * words = new std::vector<std::string>();
+    for (size_t i = 0; i < line.size();) {
+        while (i < line.size() && std::isspace((unsigned char) line[i])) {
+            ++i;
+        }
+        size_t j = i;
+        while (j < line.size() && !std::isspace((unsigned char) line[j])) {
+            ++j;
+        }
+        if (j > i) {
+            words->push_back(line.substr(i, j - i));
+        }
+        i = j;
+    }
+    if (words->empty()) {
+        *words = { "-b", "Vulkan0", "-o", "FLASH_ATTN_EXT", "-p", "hsk=256" };
+    }
+    // a 16 MiB stack, as llama-server's: the console's default is small
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_t t{};
+    if (pthread_create(&t, &attr, backend_ops_thread, words) != 0) {
+        log_line("backend-ops: could not start its thread\n");
+        delete words;
+        g_backend_ops_busy = false;
+    } else {
+        pthread_detach(t);
+    }
+    pthread_attr_destroy(&attr);
 }
 
 }  // namespace ps5lm

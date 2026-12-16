@@ -35,4 +35,13 @@ void probe_read(std::string path);
 // never takes memory from a running model.
 void probe_memory(bool model_loaded);
 
+// llama.cpp's test-backend-ops (each op on the GPU against the CPU), linked into
+// the title with its main renamed, so the GPU kernels can be checked on the
+// console. `line`: NAME=VALUE words first (set in the environment, e.g.
+// GGML_VK_FA_STAGING=0), then test-backend-ops' own arguments; empty runs
+// `-b Vulkan0 -o FLASH_ATTN_EXT -p hsk=256`. Its output goes to app.log between
+// "backend-ops: start" and "backend-ops: exit" lines. Refused while a model is
+// loaded (both would share the GPU and its memory) or while a run goes on.
+void probe_backend_ops(std::string line, bool model_loaded);
+
 }  // namespace ps5lm
