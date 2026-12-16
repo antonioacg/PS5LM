@@ -1,0 +1,41 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1d094d9..19c00ed 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1441,7 +1441,17 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+ 
+     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
+ 
+-    result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
++    // PS5LM (llama.cpp #28507, narrowed): AMD RDNA stages K/V through shared memory too, for head size 256 only.
++    // In the PR's thread, head size 72 crashed and 320/256 hung an RX 6900 XT, while 256/256 passed
++    // test-backend-ops and gave +24-33% prefill at 32k on a BC-250 (gfx1013) with Qwen4.
++    // GGML_VK_FA_STAGING=0 turns it off; it is read at every call, so a test can flip it between runs.
++    const bool amd_rdna_256 = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
++                              hsk == 256 && hsv == 256;
++    const char * staging_env = amd_rdna_256 ? getenv("GGML_VK_FA_STAGING") : nullptr;
++    const bool staging_off = staging_env != nullptr && strcmp(staging_env, "0") == 0;
++
++    result.shmem_staging = ((device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ||
++                            (amd_rdna_256 && !staging_off)) ? 1 : 0;
+ 
+     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+         result.block_rows /= 2;
+@@ -1451,6 +1461,17 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         result.shmem_staging = 0;
+     }
+ 
++    if (amd_rdna_256) {
++        // one line per outcome, so the log shows what each A/B run used
++        static std::atomic<uint32_t> logged{ 0 };
++        const uint32_t outcome = staging_off ? 1u : (result.shmem_staging ? 2u : 4u);
++        if ((logged.fetch_or(outcome) & outcome) == 0) {
++            GGML_LOG_INFO("ggml_vulkan: flash attention K/V staging in shared memory for head size 256: %s\n",
++                          staging_off ? "off (GGML_VK_FA_STAGING=0)" :
++                          result.shmem_staging ? "on" : "off (shared memory too small)");
++        }
++    }
++
+     // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
+     // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
+     if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
