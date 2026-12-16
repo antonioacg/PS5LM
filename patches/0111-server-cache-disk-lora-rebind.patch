@@ -1,0 +1,75 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 64599c1..b251d3b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2186,6 +2186,7 @@ private:
+             prompt_cache = std::make_unique<server_prompt_cache>(
+                     params_base.cache_ram_mib, n_ctx,
+                     params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);
++            prompt_cache->bind_lora(params_base.lora_adapters);
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk DIR` to enable it\n");
+         }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 025e58d..f148d18 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -5471,6 +5471,43 @@ bool server_prompt_cache::load_manifest(std::unordered_set<std::string> & keep_f
+     return true;
+ }
+ 
++// The manifest keeps an entry's LoRA list as path and scale, but are_lora_equal() compares the
++// adapter pointers, so an entry restored with a LoRA never matched a request. Each adapter takes
++// the pointer, task name and prompt prefix of the loaded one with the same path; the saved scale
++// stays. An entry naming an adapter that is not loaded keeps a null pointer: no request matches
++// it, and it stays on disk (for a later run with that adapter) until evicted.
++void server_prompt_cache::bind_lora(const std::vector<common_adapter_lora_info> & loaded) {
++    size_t n_bound   = 0;
++    size_t n_unbound = 0;
++    for (auto & st : states) {
++        if (st.prompt.lora.empty()) {
++            continue;
++        }
++        bool all_bound = true;
++        for (auto & l : st.prompt.lora) {
++            const auto it = std::find_if(loaded.begin(), loaded.end(), [&](const common_adapter_lora_info & a) {
++                return a.ptr != nullptr && a.path == l.path;
++            });
++            if (it == loaded.end()) {
++                all_bound = false;
++                continue;
++            }
++            l.ptr           = it->ptr;
++            l.task_name     = it->task_name;
++            l.prompt_prefix = it->prompt_prefix;
++        }
++        if (all_bound) {
++            ++n_bound;
++        } else {
++            ++n_unbound;
++        }
++    }
++    if (n_bound > 0 || n_unbound > 0) {
++        SRV_INF("prompt-cache: %zu restored entries use a LoRA: %zu bound to the loaded adapters, %zu name an adapter not loaded (unused)\n",
++                n_bound + n_unbound, n_bound, n_unbound);
++    }
++}
++
+ //
+ // server_slot_sched
+ //
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index fe92f6d..16d5c12 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -498,6 +498,10 @@ struct server_prompt_cache {
+     void record_presave_result(bool saved, bool aborted, double react_ms);
+     bool save_manifest(std::unordered_set<uint64_t> * persisted_ids = nullptr);
+ 
++    // the entries restored from the manifest name each LoRA by path and scale only:
++    // point them at the adapters loaded now (call once, after construction)
++    void bind_lora(const std::vector<common_adapter_lora_info> & loaded);
++
+     bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+               const std::vector<uint8_t> * tail_spec = nullptr,
+               const std::function<bool()> & should_abort = {}, bool preserve_slot_lineage = false,
