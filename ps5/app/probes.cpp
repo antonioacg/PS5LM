@@ -367,8 +367,8 @@ void probe_memory(bool model_loaded) {
 
 }  // namespace ps5lm
 
-// llama.cpp's tests/test-backend-ops.cpp; scripts/build-app.sh renames its main.
-int ps5lm_test_backend_ops_main(int argc, char ** argv);
+// llama.cpp's tests/test-backend-ops.cpp; scripts/build-app.sh renames its main (an unmangled symbol, so C linkage).
+extern "C" int ps5lm_test_backend_ops_main(int argc, char ** argv);
 
 namespace ps5lm {
 
