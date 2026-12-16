@@ -1,0 +1,70 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 09883c0..64599c1 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -6553,6 +6553,22 @@ server_context_meta server_context::get_meta() const {
+     };
+ }
+ 
++// Anthropic's own error for a prompt longer than the context, null for any other error.
++// Claude Code compacts the conversation only on this one ("prompt is too long: N tokens > M maximum").
++static json format_anthropic_context_error(const json & error_data) {
++    if (json_value(error_data, "type", std::string()) != "exceed_context_size_error") {
++        return nullptr;
++    }
++    return json {
++        {"type", "error"},
++        {"error", {
++            {"type", "invalid_request_error"},
++            {"message", string_format("prompt is too long: %d tokens > %d maximum",
++                                      json_value(error_data, "n_prompt_tokens", 0), json_value(error_data, "n_ctx", 0))},
++        }},
++    };
++}
++
+ // generator-like API for HTTP response generation
+ // may have bypass_sleep = true if the task does not use ctx_server
+ struct server_res_generator : server_res_spipe {
+@@ -6576,9 +6592,10 @@ struct server_res_generator : server_res_spipe {
+         status = 200;
+         data = safe_json_to_str(response_data);
+     }
+-    void error(const json & error_data) {
++    void error(const json & error_data, task_response_type res_type = TASK_RESPONSE_TYPE_NONE) {
+         status = json_value(error_data, "code", 500);
+-        data = safe_json_to_str({{ "error", error_data }});
++        json anthropic = res_type == TASK_RESPONSE_TYPE_ANTHROPIC ? format_anthropic_context_error(error_data) : json();
++        data = safe_json_to_str(anthropic.is_null() ? json {{ "error", error_data }} : anthropic);
+     }
+ };
+ 
+@@ -6722,7 +6739,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         if (all_results.is_terminated) {
+             return res; // connection is closed
+         } else if (all_results.error) {
+-            res->error(all_results.error->to_json());
++            res->error(all_results.error->to_json(), res_type);
+             return res;
+         } else {
+             json arr = json::array();
+@@ -6767,7 +6784,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         }
+ 
+         if (first_result->is_error()) {
+-            res->error(first_result->to_json());
++            res->error(first_result->to_json(), res_type);
+             return res;
+         }
+ 
+@@ -6793,9 +6810,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+             static auto format_error = [](task_response_type res_type, const json & res_json) {
+                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
++                    json anthropic = format_anthropic_context_error(res_json);
+                     return format_anthropic_sse({
+                         {"event", "error"},
+-                        {"data", res_json},
++                        {"data", anthropic.is_null() ? res_json : anthropic},
+                     });
+                 } else {
+                     return format_oai_sse(json {{ "error", res_json }});
