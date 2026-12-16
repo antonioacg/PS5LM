@@ -1,0 +1,80 @@
+PS5LM, on top of 0118 (llama.cpp #34410): #34410's probe counts a template as rendering
+tool_reference parts when it reads the part's name, by the value's "used" mark. The jinja
+runtime's dict get() builtin does not set that mark on what it returns, so a template written in
+Qwen4's style (item.get('name')) that does render the reference failed the probe and had its parts
+turned into text. When the mark is not there, the probe now also renders references to two
+different deferred tools: a template that renders the reference gives two different prompts.
+
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index eaefcab..95604c6 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -602,6 +602,68 @@ caps caps_get(jinja::program & prog) {
+                 result.supports_tool_reference = name->stats.used;
+             }
+         );
++
++        // PS5LM: a template that reads the name with item.get('name') leaves no trace in the stats (the get
++        // builtin does not mark what it returns as used), so also render references to two different
++        // deferred tools: a template that renders the reference gives two different prompts
++        if (!result.supports_tool_reference) {
++            const auto render_ref = [&](const std::string & ref, std::string & out) {
++                bool ok = false;
++                caps_try_execute(
++                    prog,
++                    [&]() {
++                        json args = json(R"({"query": "value"})");
++                        if (result.supports_object_arguments) {
++                            args = json{{"query", "value"}};
++                        }
++                        return json::array({
++                            {{"role", "user"}, {"content", "User message"}},
++                            {
++                                {"role", "assistant"},
++                                {"content", ""},
++                                {"tool_calls", json::array({
++                                    {
++                                        {"id", "call00001"},
++                                        {"type", "function"},
++                                        {"function", {{"name", "tool1"}, {"arguments", args}}},
++                                    },
++                                })},
++                            },
++                            {
++                                {"role", "tool"},
++                                {"content", json::array({{{"type", "tool_reference"}, {"name", ref}}})},
++                                {"tool_call_id", "call00001"},
++                            },
++                        });
++                    },
++                    nullptr, // ctx_fn
++                    [&]() {
++                        const auto tool = [](const std::string & name, bool deferred) {
++                            json function = {
++                                {"name", name},
++                                {"description", "Tool description " + name},
++                                {"parameters", {{"type", "object"}, {"properties", {{"query", {{"type", "string"}}}}}}},
++                            };
++                            if (deferred) {
++                                function["defer_loading"] = true;
++                            }
++                            return json{{"type", "function"}, {"function", function}};
++                        };
++                        return json::array({ tool("tool1", false), tool("tool2", true), tool("tool3", true) });
++                    },
++                    [&](context &, bool success, value &, value &, const std::string & rendered) {
++                        ok  = success;
++                        out = rendered;
++                    }
++                );
++                return ok;
++            };
++            std::string out2;
++            std::string out3;
++            const bool ok2 = render_ref("tool2", out2);
++            const bool ok3 = render_ref("tool3", out3);
++            result.supports_tool_reference = ok2 && ok3 && out2 != out3;
++        }
+     }
+ 
+     JJ_DEBUG("%s\n", ">>> Running capability check: preserve reasoning");
