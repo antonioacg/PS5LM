@@ -239,15 +239,25 @@ std::string open_data(const std::string & title) {
     return std::string("closed (") + strerror(err) + "), the HEN did not open it";
 }
 
+// How long a quit waits for llama-server to return. On its way out it saves
+// the conversation in its slot to the disk prompt cache and writes the cache's
+// index (patches/0112), so the next start can restore it; a long conversation
+// takes up to about a minute on the console.
+constexpr int kQuitServerWaitS = 120;
+
 // A quit request from the PC (scripts/ps5lm-app.sh close): the app ends
 // itself the way the system expects; killing a title that is rendering has
-// been followed by lost consoles (ps5-homebrew-ui's AGENTS.md).
-void quit_if_asked() {
+// been followed by lost consoles (ps5-homebrew-ui's AGENTS.md). stop_server,
+// when given, stops llama-server first (Models::stop).
+void quit_if_asked(const std::function<void()> & stop_server = nullptr) {
     if (access(g_files.quit.c_str(), F_OK) != 0) {
         return;
     }
     unlink(g_files.quit.c_str());
     ps5lm::log_line("quit requested\n");
+    if (stop_server) {
+        stop_server();
+    }
     std::fflush(nullptr);
     log_sink_flush(1000);
     sceSystemServiceLoadExec("exit", nullptr);
@@ -829,21 +839,25 @@ struct Models {
         notify("PS5LM: loading the model onto the GPU");
     }
 
-    void stop() {
+    void stop(int wait_s = 10) {
         if (!server_started) {
             return;
         }
         llama_server_terminate();
         // With a reply in flight llama-server can stay inside its HTTP thread
         // pool forever (unload during generation hung the app). We are about
-        // to be replaced by LoadExec anyway, so wait 10 s at most.
-        for (int i = 0; i < 100 && g_server_rc < 0; ++i) {
+        // to be replaced by LoadExec anyway, so wait wait_s at most: 10 s, or
+        // longer for a quit (kQuitServerWaitS), which lets it save the
+        // conversation in its slot first.
+        int waited = 0;
+        for (; waited < wait_s * 10 && g_server_rc < 0; ++waited) {
             usleep(100 * 1000);
         }
         if (g_server_rc >= 0) {
             pthread_join(server, nullptr);
+            ps5lm::log_line("llama_server returned in %.1f s\n", waited / 10.0);
         } else {
-            ps5lm::log_line("llama_server did not return in 10 s; restarting anyway\n");
+            ps5lm::log_line("llama_server did not return in %d s; going on anyway\n", wait_s);
         }
         server_started = false;
         running.clear();
@@ -1685,7 +1699,7 @@ int main(int, char **) {
             sceKernelUsleep(16667);  // the same pace without a screen
         }
         if (n % 60 == 0) {
-            quit_if_asked();
+            quit_if_asked([&] { models.stop(kQuitServerWaitS); });
         }
     }
 }
