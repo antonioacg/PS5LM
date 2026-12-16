@@ -1,0 +1,61 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b251d3b..cf6fb67 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1457,6 +1457,48 @@ public:
+         metrics.reset_bucket();
+     }
+ 
++    // The task loop has stopped (llama_server_terminate, a signal): keep the disk cache for the next
++    // start. Until now the conversation still in a slot was lost at exit unless the idle pre-save had
++    // saved it, and that runs only while another conversation is on disk. The PMF1 manifest is written
++    // first, so that the rest survives if the process ends during the slot saves (a long conversation
++    // takes up to a minute on the PS5); then each idle slot's conversation goes to the disk cache when
++    // no entry holds it yet, and the manifest is written again. The destructor writes it once more.
++    void persist_before_exit() {
++        if (sleeping || !prompt_cache || prompt_cache->disk_disabled) {
++            return;
++        }
++        prompt_cache->save_manifest();
++
++        size_t n_saved = 0;
++        for (auto & slot : slots) {
++            if (slot.is_processing() || slot.prompt.tokens.empty()) {
++                continue;
++            }
++            if (prompt_cache->has_exact_entry(slot.prompt)) {
++                SLT_INF(slot, "exit: the conversation (%zu tokens) is already in the prompt cache\n", slot.prompt.tokens.size());
++                continue;
++            }
++            const int64_t t_start = ggml_time_us();
++            std::vector<uint8_t> data_spec;
++            if (spec) {
++                common_speculative_get_state(spec.get(), slot.id, data_spec);
++            }
++            // with a RAM cache the normal save keeps the state in RAM, which ends with the process:
++            // the idle pre-save's path (preserve_slot_lineage) writes it to disk instead
++            const bool ram_cache = !prompt_cache->ram_disabled && !llama_state_seq_park_is_compact(slot.ctx_tgt);
++            const bool saved = prompt_cache->save(slot.prompt, slot.ctx_tgt, slot.ctx_dft, slot.id,
++                                                  data_spec.empty() ? nullptr : &data_spec, {},
++                                                  /*preserve_slot_lineage=*/ram_cache);
++            SLT_INF(slot, "exit: %s the conversation (%zu tokens) to the disk cache (%.2f s)\n",
++                    saved ? "saved" : "could not save", slot.prompt.tokens.size(), (ggml_time_us() - t_start) / 1e6);
++            n_saved += saved ? 1 : 0;
++        }
++
++        if (n_saved > 0) {
++            prompt_cache->save_manifest();
++        }
++    }
++
+ private:
+     // note: accessing these fields outside of this class is not thread-safe
+     // use server_context methods instead
+@@ -6482,6 +6524,7 @@ bool server_context::load_model(common_params & params) {
+ void server_context::start_loop() {
+     auto & params = impl->params_base;
+     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
++    impl->persist_before_exit();
+ }
+ 
+ void server_context::terminate() {
