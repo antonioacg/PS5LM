@@ -1,0 +1,417 @@
+llama.cpp #34410 (HadiCherkaoui, open, head b94435aa): chat : pass tool_reference parts as
+text to templates without support. Verbatim. A supports_tool_reference template capability
+(the probe renders a tool result holding one tool_reference part and checks the template reads
+its name); for a template that fails it, the message normalizer turns each tool_reference part
+into a text part holding the tool name. LFM3 (and any template that reads the part's name, such
+as a Qwen4 variant that renders deferred tools at the reference) keeps the part unchanged.
+Plus models/templates/Qwen4-35B-A3B.jinja from upstream at that head (byte-identical to the
+UD-IQ2_XXS GGUF's template): the PR's new test-chat case reads it and the pin lacks it.
+
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 60f0fe7..f83f943 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -499,10 +499,12 @@ struct messages_inp_normalizer {
+     // if string=true and array=false, convert array to string
+     // if string=false and array=true, convert string to array
+     // if both are true, do nothing
++    // a template that cannot render a tool_reference part gets the tool name as a text part
+     json normalize(const json & messages) {
+         bool only_string = caps.supports_string_content && !caps.supports_typed_content;
+         bool only_typed  = !caps.supports_string_content && caps.supports_typed_content;
+-        if ((!only_string && !only_typed) || !messages.is_array()) {
++        bool ref_as_text = !caps.supports_tool_reference;
++        if ((!only_string && !only_typed && !ref_as_text) || !messages.is_array()) {
+             return messages;
+         }
+         json normalized = json::array();
+@@ -510,6 +512,16 @@ struct messages_inp_normalizer {
+             json copy = msg;
+             if (copy.contains("content")) {
+                 json & it = copy.at("content");
++                if (ref_as_text && it.is_array()) {
++                    for (auto & part : it) {
++                        if (part.is_object() && part.value("type", "") == "tool_reference") {
++                            part = json{
++                                {"type", "text"},
++                                {"text", part.value("name", "")},
++                            };
++                        }
++                    }
++                }
+                 if (only_typed && it.is_string()) {
+                     it = json::array({
+                         json{
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index 1f967da..eaefcab 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -116,6 +116,7 @@ std::map<std::string, bool> caps::to_map() const {
+         {"supports_preserve_reasoning", supports_preserve_reasoning},
+         {"supports_reasoning_effort", supports_reasoning_effort},
+         {"supports_object_arguments", supports_object_arguments},
++        {"supports_tool_reference", supports_tool_reference},
+     };
+ }
+ 
+@@ -517,6 +518,92 @@ caps caps_get(jinja::program & prog) {
+         }
+     );
+ 
++    if (result.supports_tool_calls && result.supports_typed_content) {
++        JJ_DEBUG("%s\n", ">>> Running capability check: tool reference");
++
++        // case: a tool result that names a deferred tool
++        caps_try_execute(
++            prog,
++            [&]() {
++                json args = json(R"({"query": "value"})");
++                if (result.supports_object_arguments) {
++                    args = json{{"query", "value"}};
++                }
++
++                // messages
++                return json::array({
++                    {
++                        {"role", "user"},
++                        {"content", "User message"},
++                    },
++                    {
++                        {"role", "assistant"},
++                        {"content", ""},
++                        {"tool_calls", json::array({
++                            {
++                                {"id", "call00001"},
++                                {"type", "function"},
++                                {"function", {
++                                    {"name", "tool1"},
++                                    {"arguments", args}
++                                }}
++                            }
++                        })}
++                    },
++                    {
++                        {"role", "tool"},
++                        {"content", json::array({
++                            {
++                                {"type", "tool_reference"},
++                                {"name", "tool2"}
++                            }
++                        })},
++                        {"tool_call_id", "call00001"}
++                    },
++                });
++            },
++            nullptr, // ctx_fn
++            [&]() {
++                // tools
++                return json::array({
++                    {
++                        {"type", "function"},
++                        {"function", {
++                            {"name", "tool1"},
++                            {"description", "Tool description"},
++                            {"parameters", {
++                                {"type", "object"},
++                                {"properties", {
++                                    {"query", {{"type", "string"}}},
++                                }},
++                            }},
++                        }},
++                    },
++                    {
++                        {"type", "function"},
++                        {"function", {
++                            {"name", "tool2"},
++                            {"description", "Tool description"},
++                            {"defer_loading", true},
++                            {"parameters", {
++                                {"type", "object"},
++                                {"properties", json::object()},
++                            }},
++                        }},
++                    },
++                });
++            },
++            [&](context &, bool success, value & messages, value &, const std::string &) {
++                if (!success) {
++                    return; // the template rejects the part
++                }
++                auto & name = messages->at(2)->at("content")->at(0)->at("name");
++                caps_print_stats(name, "messages[2].content[0].name");
++                result.supports_tool_reference = name->stats.used;
++            }
++        );
++    }
++
+     JJ_DEBUG("%s\n", ">>> Running capability check: preserve reasoning");
+ 
+     // case: preserve reasoning content in chat history
+diff --git a/common/jinja/caps.h b/common/jinja/caps.h
+index f231309..39e4bfc 100644
+--- a/common/jinja/caps.h
++++ b/common/jinja/caps.h
+@@ -32,6 +32,9 @@ struct caps {
+ 
+     bool supports_object_arguments = false;
+ 
++    // renders a {"type": "tool_reference", "name": ...} content part, the result of a tool search
++    bool supports_tool_reference = false;
++
+     // for reporting on server
+     std::map<std::string, bool> to_map() const;
+ 
+diff --git a/models/templates/Qwen4-35B-A3B.jinja b/models/templates/Qwen4-35B-A3B.jinja
+new file mode 100644
+index 0000000..88f39cd
+--- /dev/null
++++ b/models/templates/Qwen4-35B-A3B.jinja
+@@ -0,0 +1,220 @@
++{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
++    - tool-result ordering is limited to text-only runs with explicit tool_call_id.
++      Media runs keep input order: HF collects media before rendering this template.
++      Missing/null tool_call_id never falls back to id: newer HF versions strip null
++      fields before rendering, so these cases cannot be distinguished here.
++      For full Python ordering semantics, reorder messages before media collection.
++    - tool_calls[].function.arguments is only read as a dict; other types cause exceptions.
++    - no anti-injection: the encoder tokenizes data with allow_special=false, so message
++      text can never become a control token. A flat string cannot express that, and
++      re-tokenizing it does not reproduce the encoder's token ids -- use the Qwen4
++      tokenizer's apply_chat_template(tokenize=True) for exact ids.
++    - the generation blocks (return_assistant_tokens_mask) cover a whole assistant
++      body; the encoder additionally masks out media placeholders inside it.
++-#}
++{%- macro render_content(content) -%}
++    {%- if content is string -%}
++        {{- content -}}
++    {%- elif content is iterable and content is not mapping -%}
++        {%- for item in content -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') == 'text' -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- elif item.get('type') in ('image', 'image_url') -%}
++                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('video', 'video_url') -%}
++                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('audio', 'audio_url') -%}
++                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
++            {%- else -%}
++                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif content is not none -%}
++        {{- content | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_reasoning(reasoning) -%}
++    {%- if reasoning is string -%}
++        {{- reasoning -}}
++    {%- elif reasoning is iterable and reasoning is not mapping -%}
++        {%- for item in reasoning -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') in (none, 'text') -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- else -%}
++                {{- item | tojson -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif reasoning is not none -%}
++        {{- reasoning | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_tools(tools) -%}
++    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
++    {%- for tool in tools -%}
++        {%- if tool is not mapping -%}
++            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
++        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
++            {{- tool | tojson -}}
++        {%- elif 'function' in tool -%}
++            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
++        {%- else -%}
++            {{- ({'type': 'function', 'function': tool}) | tojson -}}
++        {%- endif -%}
++        {{- '\n' -}}
++    {%- endfor -%}
++    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
++    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
++{%- endmacro -%}
++{%- macro render_tool_calls(tool_calls) -%}
++    {%- for tool_call in tool_calls -%}
++        {%- if tool_call.function is mapping -%}
++            {%- set name = tool_call.function.get('name', '') -%}
++            {%- set arguments = tool_call.function.get('arguments') -%}
++        {%- else -%}
++            {%- set name = tool_call.get('name', '') -%}
++            {%- set arguments = tool_call.get('arguments') -%}
++        {%- endif -%}
++        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
++        {%- if arguments is mapping -%}
++            {%- for arg_name, arg_value in arguments | items -%}
++                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
++                {{- arg_value if arg_value is string else arg_value | tojson -}}
++                {{- '\n</parameter>\n' -}}
++            {%- endfor -%}
++        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
++            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
++        {%- endif -%}
++        {{- '</function>\n</tool_call>' -}}
++    {%- endfor -%}
++{%- endmacro -%}
++{%- set enable_thinking = enable_thinking | default(none) -%}
++{%- if enable_thinking is not none and enable_thinking is not boolean -%}
++    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set reasoning_effort = reasoning_effort | default(none) -%}
++{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
++    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
++{%- endif -%}
++{%- if enable_thinking is none -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- elif enable_thinking -%}
++    {%- if reasoning_effort == 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
++    {%- endif -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- else -%}
++    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
++    {%- endif -%}
++    {%- set effort = 'off' -%}
++{%- endif -%}
++{%- set preserve_thinking = preserve_thinking | default(true) -%}
++{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
++    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
++{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
++{%- if tools -%}
++    {{- '\n\n' -}}
++    {{- render_tools(tools) -}}
++{%- endif -%}
++{{- '<|im_end|>\n' -}}
++{#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
++{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
++{%- for message in messages + [none] -%}
++    {%- if message is none or message.get('role') != 'tool' -%}
++        {%- if not order.unresolved -%}
++            {%- set order.pending = order.pending | sort(attribute='position') -%}
++        {%- endif -%}
++        {%- for item in order.pending -%}
++            {%- set order.messages = order.messages + [item.message] -%}
++        {%- endfor -%}
++        {%- set order.pending = [] -%}
++        {%- set order.unresolved = false -%}
++        {%- if message is not none -%}
++            {%- if message.get('role') == 'assistant' -%}
++                {%- set order.call_ids = [] -%}
++                {%- for call in message.get('tool_calls') or [] -%}
++                    {%- if call is mapping and call.get('id') is not none -%}
++                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
++                    {%- endif -%}
++                {%- endfor -%}
++            {%- endif -%}
++            {%- set order.messages = order.messages + [message] -%}
++        {%- endif -%}
++    {%- else -%}
++        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
++        {%- set content = message.get('content') -%}
++        {%- if content is iterable and content is not string and content is not mapping -%}
++            {%- for part in content -%}
++                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
++                    {%- set order.unresolved = true -%}
++                {%- endif -%}
++            {%- endfor -%}
++        {%- elif content is not none and content is not string -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set cid = message.get('tool_call_id') -%}
++        {%- set match = namespace(position=none) -%}
++        {%- for call_id in order.call_ids -%}
++            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
++                {%- set match.position = loop.index0 -%}
++            {%- endif -%}
++        {%- endfor -%}
++        {%- if match.position is none -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
++    {%- endif -%}
++{%- endfor -%}
++{%- set messages = order.messages -%}
++{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}
++{%- set ns = namespace(last_user=-1) -%}
++{%- if not preserve_thinking -%}
++    {%- for message in messages -%}
++        {%- if message.get('role') == 'user' -%}
++            {%- set ns.last_user = loop.index0 -%}
++        {%- endif -%}
++    {%- endfor -%}
++{%- endif -%}
++{%- for message in messages -%}
++    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
++    {%- if role in ('system', 'user') -%}
++        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
++    {%- elif role == 'assistant' -%}
++        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
++            {%- set reasoning = '' -%}
++        {%- elif 'reasoning_content' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
++        {%- elif 'reasoning' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
++        {%- else -%}
++            {%- set reasoning = '' -%}
++        {%- endif -%}
++        {%- set content = render_content(message.get('content')) | trim -%}
++        {{- '<|im_start|>assistant\n' -}}
++        {%- generation -%}
++        {{- '<think>' + reasoning + '</think>' + content -}}
++        {%- if message.get('tool_calls') -%}
++            {{- render_tool_calls(message['tool_calls']) -}}
++        {%- endif -%}
++        {{- '<|im_end|>' -}}
++        {%- endgeneration -%}
++        {{- '\n' -}}
++    {%- elif role == 'tool' -%}
++        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
++    {%- else -%}
++        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
++    {%- endif -%}
++{%- endfor -%}
++{%- if add_generation_prompt -%}
++    {{- '<|im_start|>assistant\n' -}}
++    {{- '<think>' -}}
++    {%- if effort == 'off' -%}
++        {{- '</think>' -}}
++    {%- endif -%}
++{%- endif -%}
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 9612624..70b7de0 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -6107,6 +6107,23 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             assert_not_contains(prompt, "tool_reference");
+         }
+ 
++        // a template without tool_reference support gets the tool name as text instead of the part
++        {
++            auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
++            common_chat_templates_inputs inputs;
++            inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
++                {"role": "user", "content": "Buy the blue one"},
++                {"role": "assistant", "tool_calls": [{"id": "c0", "type": "function",
++                 "function": {"name": "tool_search", "arguments": "{\"query\": \"buy\"}"}}]},
++                {"role": "tool", "tool_call_id": "c0", "name": "tool_search", "content": [{"type": "tool_reference", "name": "buy"}]}
++            ])"));
++            inputs.tools                 = deferred_tools;
++            inputs.add_generation_prompt = true;
++            const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
++            assert_contains(prompt, "<|im_start|>tool\nbuy\n<|im_end|>");
++            assert_not_contains(prompt, "tool_reference");
++        }
++
+         tst.test(
+                "<tool_call>\n"
+                "<function=buy>\n"
