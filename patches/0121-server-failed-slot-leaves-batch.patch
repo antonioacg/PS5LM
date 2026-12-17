@@ -1,0 +1,91 @@
+PS5LM: a slot that throws while it adds to the batch (std::bad_alloc when memory ran out on
+2026-12-16) is released by iterate()'s handlers, but its tokens stayed in the batch with no slot
+batched, and the next pass ended the server on GGML_ASSERT(batch.slot_batched || batch.size() == 0).
+The handlers now take the slot's tokens out of the batch, and that state, should it still happen,
+aborts the slots and clears the batch instead of ending the server.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6c99062..5088171 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4348,6 +4348,36 @@ private:
+         return true;
+     }
+ 
++    // PS5LM 0121: a slot that fails while it adds to the batch (std::bad_alloc when memory ran out on
++    // 2026-12-16) left its tokens there with no slot batched, and the next pass ended the server on
++    // GGML_ASSERT(batch.slot_batched || batch.size() == 0). Take its tokens out with it.
++    void drop_from_batch(const server_slot & failed) {
++        if (batch.size() == 0) {
++            return;
++        }
++        auto & toks = batch.tokens;
++        const bool has_embd = std::any_of(toks.begin(), toks.end(), [&](const server_batch::token & t) {
++            return t.id_slot == failed.id && t.i_embd >= 0;
++        });
++        if (has_embd) {
++            batch.clear();   // embedding rows are indexed by position: rebuild the batch from scratch
++        } else {
++            toks.erase(std::remove_if(toks.begin(), toks.end(),
++                                      [&](const server_batch::token & t) { return t.id_slot == failed.id; }),
++                       toks.end());
++        }
++        if (batch.size() == 0) {
++            batch.clear();
++        } else if (batch.slot_batched == nullptr || batch.slot_batched->id == failed.id) {
++            batch.slot_batched = nullptr;
++            for (auto & other : slots) {
++                if (other.id == toks.front().id_slot) {
++                    batch.slot_batched = &other;
++                }
++            }
++        }
++    }
++
+     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
+         for (int pass = 0; pass < 2; ++pass) {
+             for (auto & slot : slots) {
+@@ -4360,12 +4390,14 @@ private:
+                 } catch (const std::bad_alloc & e) {
+                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                    drop_from_batch(slot);
+                     slot.prompt_clear();
+                     introspect_capture.clear();
+                     slot.release();
+                 } catch (const std::exception & e) {
+                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                    drop_from_batch(slot);
+                     slot.release();
+                 }
+             }
+@@ -4379,12 +4411,14 @@ private:
+             } catch (const std::bad_alloc & e) {
+                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                drop_from_batch(*slot);
+                 slot->prompt_clear();
+                 introspect_capture.clear();
+                 slot->release();
+             } catch (const std::exception & e) {
+                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                drop_from_batch(*slot);
+                 slot->release();
+             }
+         }
+@@ -4562,7 +4596,12 @@ private:
+             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
+         }
+ 
+-        GGML_ASSERT(batch.slot_batched || batch.size() == 0);
++        // PS5LM 0121: was GGML_ASSERT(batch.slot_batched || batch.size() == 0), which ended the server
++        if (!batch.slot_batched && batch.size() > 0) {
++            SRV_ERR("%d tokens in the batch and no slot for them; dropping them\n", batch.size());
++            abort_all_slots("the server dropped a batch it could not finish");
++            batch.clear();
++        }
+ 
+         if (batch.slot_batched) {
+             auto & slot_batched      = batch.slot_batched;

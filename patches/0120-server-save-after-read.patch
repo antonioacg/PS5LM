@@ -1,0 +1,58 @@
+PS5LM: when a request has read many new tokens (LLAMA_SAVE_AFTER_READ_MIN, default 8192; 0 turns it
+off), the conversation is saved to the disk cache as soon as the reading ends, before the first
+token is written. The save is the idle pre-save's (non-destructive, incremental), so the slot goes
+straight on. On 2026-12-16 the server ran out of memory 3.5 min into an answer after reading 161k
+tokens for 15 min; the read was lost with the slot, and the retry had to read it all again.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3332a4c..6c99062 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2520,6 +2520,37 @@ private:
+         return res;
+     }
+ 
++    // PS5LM 0120: when a request has read a lot, save the conversation to the disk cache as soon as
++    // the reading ends, before writing starts, so an error while writing doesn't cost the read: on
++    // 2026-12-16 the server ran out of memory 3.5 min into an answer, after a 15-minute read of 161k
++    // tokens, and the read was lost. Saved like the idle pre-save (non-destructive, incremental: what
++    // is already on disk is reused), so the slot goes straight on to write. LLAMA_SAVE_AFTER_READ_MIN:
++    // the new tokens a request must have read to be saved (default 8192, 0 = never).
++    void maybe_save_after_read(server_slot & slot) {
++        static const int64_t min_tokens = [] {
++            const char * v = getenv("LLAMA_SAVE_AFTER_READ_MIN");
++            return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 8192;
++        }();
++        if (min_tokens <= 0 || !prompt_cache || prompt_cache->disk_disabled || sleeping) {
++            return;
++        }
++        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.stats.n_prompt_processed < min_tokens) {
++            return;
++        }
++        if (prompt_cache->has_exact_entry(slot.prompt)) {
++            return;
++        }
++        const int64_t t_start = ggml_time_us();
++        bool aborted = false;
++        const bool saved = slot.prompt_presave(*prompt_cache, [] { return false; }, nullptr, &aborted, spec.get());
++        if (saved) {
++            prompt_cache->update();
++        }
++        SLT_INF(slot, "save after reading %d new tokens: %s (%zu tokens) in %.2f s\n",
++                (int) slot.stats.n_prompt_processed, saved ? "saved" : "NOT saved", slot.prompt.tokens.size(),
++                (ggml_time_us() - t_start) / 1e6);
++    }
++
+     // Non-destructively pre-save idle slot(s) to disk cache when >= 1 OTHER chat already
+     // resides on disk AND the slot would not fit in Tier-1 RAM / DirectMemory headroom,
+     // keeping live VRAM KV/RECR 100% intact and aborting immediately on new requests.
+@@ -6213,6 +6244,9 @@ private:
+ 
+                 GGML_ASSERT(slot.task->need_sampling());
+ 
++                // PS5LM 0120: the read is complete in the KV cache; keep it before writing
++                maybe_save_after_read(slot);
++
+                 // prompt evaluated for next-token prediction
+                 slot.state = SLOT_STATE_GENERATING;
+ 
