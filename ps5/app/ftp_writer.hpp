@@ -79,16 +79,21 @@ constexpr int kFtpsrvPort      = 2121;  // the user's ftpsrv
 constexpr int kOwnFtpsrvPort   = 2123;  // PS5LM's copy (patches/ftpsrv)
 constexpr int kElfLoaderPort   = 9021;
 constexpr const char * kOwnFtpsrvElf = "/app0/payloads/ps5lm-ftpsrv.elf";
+// The same payload where Payload Manager (port 8084) can load it from: on a console where the
+// ELF loader takes a payload but doesn't run it (PPSA99577's, 2026-12-17: neither ps5lm-ftpsrv nor
+// ps5-exporter ever started from 9021), Payload Manager does. The Mac's tools/ps5lm.sh keeps it there.
+constexpr int kPayloadManagerPort = 8084;
+constexpr const char * kPldmgrFtpsrvElf = "/data/pldmgr/payloads/local/ps5lm-ftpsrv/ps5lm-ftpsrv.elf";
 constexpr const char * kFtpCheckFile = "/data/PS5LM/.ps5lm-ftp-check";
 
 // Connects ftp (not connected yet) to 2121, else 2123. The first time 2121
 // answers, one byte is written to kFtpCheckFile through it; when that fails
 // (an ftpsrv without a command PS5LM needs), 2121 is left alone for the rest
-// of the run. When nothing listens on 2123, the first call that needs it sends
-// kOwnFtpsrvElf to the ELF loader on 9021 and waits up to 5 s for it; that
-// happens at most once per app run, also when several threads get here at
-// once. False with error when no server answers: the caller writes the file
-// itself then.
+// of the run. When nothing listens on 2123, a call that needs it asks Payload
+// Manager to load kPldmgrFtpsrvElf, else sends kOwnFtpsrvElf to the ELF loader
+// on 9021, and waits up to 5 s for it; at most once a minute, also when several
+// threads get here at once, so a copy that ended is started again. False with
+// error when no server answers: the caller writes the file itself then.
 bool connect_ftp_writer(FtpWriter & ftp, std::string & error);
 
 // ftpsrv's answer when the disk is full (552, or 451/452 with errno's text).

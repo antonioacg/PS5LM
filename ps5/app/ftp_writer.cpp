@@ -32,6 +32,42 @@ constexpr int kSendFlags = MSG_NOSIGNAL;
 constexpr int kSendFlags = 0;
 #endif
 
+// Asks Payload Manager on this console to load a payload from its path (POST /loadpayload:<path>,
+// with the X-PLDMGR-Request marker that 0.6.0 and later want). True when it answered 200.
+bool load_via_payload_manager(const char * path, std::string & error) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        error = std::string("socket: ") + std::strerror(errno);
+        return false;
+    }
+    timeval tv = { 5, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in to = {};
+#ifdef __FreeBSD__
+    to.sin_len = sizeof(to);
+#endif
+    to.sin_family      = AF_INET;
+    to.sin_port        = htons((uint16_t) kPayloadManagerPort);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, (sockaddr *) &to, sizeof(to)) != 0) {
+        error = "no Payload Manager on " + std::to_string(kPayloadManagerPort) + ": " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    const std::string req = std::string("POST /loadpayload:") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                            "X-PLDMGR-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    char reply[64] = {};
+    const bool sent = ::send(fd, req.data(), req.size(), kSendFlags) == (ssize_t) req.size();
+    const ssize_t n = sent ? ::recv(fd, reply, sizeof(reply) - 1, 0) : -1;
+    ::close(fd);
+    if (n <= 0 || std::strncmp(reply, "HTTP/1.1 200", 12) != 0) {
+        error = "Payload Manager: " + (n > 0 ? std::string(reply, std::strcspn(reply, "\r\n")) : std::string("no answer"));
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int FtpWriter::dial(int port, std::string & error) {
@@ -371,6 +407,7 @@ bool user_ftpsrv_works(FtpWriter & ftp, std::string & error) {
 bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
     static std::mutex m;
     static bool       sent = false;
+    static std::chrono::steady_clock::time_point last_try;
     std::string       error_2121, error_2123;
     ftp.set_port(kFtpsrvPort);
     if (ftp.connect(error_2121)) {
@@ -388,8 +425,9 @@ bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
         return false;
     };
     std::lock_guard<std::mutex> lock(m);
-    if (sent) {
-        // Sent by this run already, maybe by another thread a moment ago.
+    const auto now = std::chrono::steady_clock::now();
+    if (sent && now - last_try < std::chrono::seconds(60)) {
+        // Started a moment ago, maybe by another thread.
         return ftp.connect(error_2123) || none(error_2123);
     }
     if (!ftp.refused()) {
@@ -397,13 +435,18 @@ bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
         // not one to start again on top of it.
         return none(error_2123);
     }
-    sent = true;
-    // The ELF loader runs what it read once the connection ends.
-    if (!send_payload(kOwnFtpsrvElf, kElfLoaderPort)) {
-        ps5lm::log_line("ftpsrv: could not send %s to elfldr on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
-        return none(error_2123 + "; not started: no elfldr on " + std::to_string(kElfLoaderPort) + " took it");
+    sent     = true;
+    last_try = now;
+    std::string pm_error;
+    if (load_via_payload_manager(kPldmgrFtpsrvElf, pm_error)) {
+        ps5lm::log_line("ftpsrv: Payload Manager loads %s\n", kPldmgrFtpsrvElf);
+    } else if (send_payload(kOwnFtpsrvElf, kElfLoaderPort)) {
+        // The ELF loader runs what it read once the connection ends.
+        ps5lm::log_line("ftpsrv: %s; sent %s to the ELF loader on %d\n", pm_error.c_str(), kOwnFtpsrvElf, kElfLoaderPort);
+    } else {
+        ps5lm::log_line("ftpsrv: %s; could not send %s to elfldr on %d\n", pm_error.c_str(), kOwnFtpsrvElf, kElfLoaderPort);
+        return none(error_2123 + "; not started: " + pm_error + ", and no elfldr on " + std::to_string(kElfLoaderPort) + " took it");
     }
-    ps5lm::log_line("ftpsrv: sent %s to the ELF loader on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 25; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -414,7 +457,7 @@ bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
         }
     }
     ps5lm::log_line("ftpsrv: PS5LM's own copy does not answer on %d: %s\n", kOwnFtpsrvPort, error_2123.c_str());
-    return none(error_2123 + "; sent to the ELF loader, but it did not start within 5 s");
+    return none(error_2123 + "; started, but it did not answer within 5 s");
 }
 
 bool ftp_disk_full(const std::string & error) {
