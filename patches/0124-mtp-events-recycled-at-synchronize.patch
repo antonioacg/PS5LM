@@ -1,0 +1,31 @@
+PS5LM: #162's MTP device buffers (h_nextn, layer input) order their writers and readers with backend events
+recorded at every decode. A backend hands a recorded event back for reuse only when that event is
+synchronized, and llama_context::synchronize(), which runs after every decode, marked them synced without
+it: every decode created new Vulkan events. On the console (2026-12-17) the driver ran out after ~9,000
+written tokens per server run, summed over requests (createEvent: ErrorOutOfDeviceMemory), and from then on
+every request failed until a restart. synchronize() now synchronizes the four events too; they are done by
+then (or wait for the other context's last record), so it recycles them. Mac (MoltenVK, #162's tiny
+qwen4exp): 2,000 unrecycled events per event in a 2,000-token reply before, none after, the same tokens.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index b5f7a9f..a8d326d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1033,6 +1033,17 @@ void llama_context::synchronize() {
+     }
+ 
+     ggml_backend_sched_synchronize(sched.get());
++    // PS5LM 0124: the MTP buffers' events (h_nextn, layer input) are recorded at every decode, and a backend
++    // hands a recorded event back for reuse only when that event is synchronized. This full synchronize
++    // marks them synced without that, so every decode made new ones: on the console the driver ran out
++    // after ~9,000 written tokens per server run (createEvent: ErrorOutOfDeviceMemory, then every request
++    // failed). Our work is done here, and with it every wait on the read events; synchronizing each event
++    // returns at once (or waits for the other context's last record) and recycles it.
++    for (auto * ev : { ev_h_nextn_written.get(), ev_h_nextn_read.get(), ev_layer_inp_written.get(), ev_layer_inp_read.get() }) {
++        if (ev) {
++            ggml_backend_event_synchronize(ev);
++        }
++    }
+     h_nextn_dev_synced = true;
+     ev_h_nextn_written_recorded = false;
+     if (cparams.ctx_state_src) {
