@@ -1,0 +1,125 @@
+PS5LM: with the compact K pool (LLAMA_COMPACT_KPOOL, on by default since 0042) the indexer can cut a
+sequence back to an arbitrary position only within its raw ring (the last 4096 positions); further back,
+only to a pool boundary (0044/0094's can_trim_compact_kpool). The next request restores the checkpoint
+made 4 tokens before the end of the previous prompt and cuts back to it, past the whole reply written
+after it: a reply longer than ~4k tokens with that checkpoint off the pool grid failed ("cannot rewind
+the context", 2026-12-17: a 5,907-token reply, then a 161k-token conversation read again in full). The
+end-of-prompt checkpoint now goes on the grid, up to kpool - 1 tokens earlier;
+llama_state_seq_park_trim_align() gives the step (kpool with the compact pool, else 1).
+
+diff --git a/include/llama.h b/include/llama.h
+index ca23d1f..3b0d701 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1045,6 +1045,10 @@ llama_state_acquire_write_buf_cb   acquire_cb,
+                        llama_pos   p0);
+     LLAMA_API bool llama_state_seq_park_is_compact(
+             struct llama_context * ctx);
++    // The step of the positions a sequence can always be cut back to: the indexer pool size with the
++    // compact K pool (beyond its raw ring, only pool boundaries can be trimmed), else 1.
++    LLAMA_API uint32_t llama_state_seq_park_trim_align(
++            struct llama_context * ctx);
+ 
+     //
+     // Decoding
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 935d62f..b5f7a9f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4586,6 +4586,18 @@ size_t llama_context::state_seq_park_set(llama_seq_id seq_id, int part, bool app
+     return io.n_bytes();
+ }
+ 
++uint32_t llama_context::state_seq_park_trim_align() const {
++    llama_kv_cache * attn;
++    llama_memory_recurrent * recr;
++    llama_memory_hybrid_idx * hybrid_idx;
++    llama_kv_cache * idx;
++    llama_park_split(memory.get(), attn, recr, hybrid_idx, idx);
++    if (hybrid_idx && hybrid_idx->is_compact_kpool() && hybrid_idx->get_mem_idx() != nullptr) {
++        return std::max<uint32_t>(1, hybrid_idx->get_kpool());
++    }
++    return 1;
++}
++
+ bool llama_context::state_seq_park_can_trim(llama_seq_id seq_id, llama_pos p0) const {
+     llama_kv_cache * attn;
+     llama_memory_recurrent * recr;
+@@ -5955,6 +5967,10 @@ bool llama_state_seq_park_can_trim(llama_context * ctx, llama_seq_id seq_id, lla
+     return ctx ? ctx->state_seq_park_can_trim(seq_id, p0) : true;
+ }
+ 
++uint32_t llama_state_seq_park_trim_align(llama_context * ctx) {
++    return ctx ? ctx->state_seq_park_trim_align() : 1;
++}
++
+ bool llama_state_seq_park_is_compact(llama_context * ctx) {
+     return ctx ? ctx->state_seq_park_is_compact() : false;
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 8bae8be..4de5090 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -188,6 +188,7 @@ struct llama_context {
+     size_t   state_seq_park_set(llama_seq_id seq_id, int part, bool append, const uint8_t * src, size_t size,
+                                 llama_state_park_tensor_fn tensor_fn, void * user_data);
+     bool     state_seq_park_can_trim(llama_seq_id seq_id, llama_pos p0) const;
++    uint32_t state_seq_park_trim_align() const;
+     bool     state_seq_park_is_compact() const;
+ 
+     bool state_load_file(
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5088171..9756088 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1563,6 +1563,10 @@ private:
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+ 
++    // PS5LM 0122: the step of the positions the target can always be cut back to (the compact K pool's
++    // block size, else 1); the end-of-prompt checkpoint is placed on it
++    int32_t ckpt_align = 1;
++
+     // minimum system/tools prefix that keeps a pinned checkpoint at the first user message
+     // (env: LLAMA_SYS_CKPT_MIN, 0 disables the system prompt cache)
+     int32_t sys_ckpt_min_tokens = 1024;
+@@ -2265,9 +2269,13 @@ private:
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
++        ckpt_align = (int32_t) std::max<uint32_t>(1, llama_state_seq_park_trim_align(ctx_tgt));
+         if (params_base.n_ctx_checkpoints > 0) {
+             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
+                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
++            if (ckpt_align > 1) {
++                SRV_INF("end-of-prompt checkpoints on the compact K pool's grid of %d positions\n", ckpt_align);
++            }
+         } else {
+             SRV_TRC("%s", "context checkpoints disabled\n");
+         }
+@@ -5672,7 +5680,7 @@ private:
+                         if (params_base.n_ctx_checkpoints > 1 || input_tokens.has_mtmd) {
+                             return true;
+                         }
+-                        return pos >= (int64_t) slot.task->n_tokens() - std::min<int64_t>(n_batch, 4);
++                        return pos >= (int64_t) slot.task->n_tokens() - std::min<int64_t>(n_batch, 4 + ckpt_align - 1);
+                     };
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+@@ -5754,6 +5762,16 @@ private:
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
++                                // PS5LM 0122: the next request restores this checkpoint and cuts the
++                                // target back to it, past the whole reply written after it. The compact
++                                // K pool can cut back that far only to a pool boundary, so the
++                                // checkpoint goes on the pool grid, up to ckpt_align - 1 tokens earlier.
++                                // Off it, a reply longer than the pool's raw ring (4096) made the next
++                                // request read the whole conversation again ("cannot rewind").
++                                const int64_t n_all = slot.task->n_tokens();
++                                if (ckpt_align > 1 && n_all >= offset) {
++                                    offset += (int) ((n_all - offset) % ckpt_align);
++                                }
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last && checkpoint_kept(slot.prompt.n_tokens())) {
+                                     should_break = true;

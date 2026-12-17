@@ -1,0 +1,53 @@
+PS5LM: the Vulkan scratch buffers (prealloc_x/y/split_k) follow the context and are replaced by larger
+ones as a chat grows; on 2026-12-17 one of them ran the console's fixed memory pool out at ~172k tokens
+(3bit-262k). Each one's growth is logged (at 1.25x the size last logged, from 16 MiB), so the next
+out-of-memory names the buffer.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b74fe78..2372037 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -13765,6 +13765,16 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, std::move(p));
+ }
+ 
++// PS5LM 0123: the scratch buffers below follow the context, so they are replaced by larger ones as a chat
++// grows; on a console with a fixed memory pool one of them ran it out at ~172k tokens (2026-12-17). Log each
++// one's growth (when it reaches 1.25x the size last logged, from 16 MiB) so the next out-of-memory names it.
++static void ggml_vk_log_scratch(const char * name, size_t & logged, size_t size) {
++    if (size >= ((size_t) 16 << 20) && size >= logged + logged / 4) {
++        GGML_LOG_INFO("ggml_vulkan: scratch %s grows to %.1f MiB\n", name, size / 1048576.0);
++        logged = size;
++    }
++}
++
+ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
+ #if defined(GGML_VULKAN_RUN_TESTS)
+     const std::vector<size_t> vals {
+@@ -13886,6 +13896,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
+         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
+         // Resize buffer
++        static size_t logged_x = 0;
++        ggml_vk_log_scratch("x", logged_x, ctx->prealloc_size_x);
+         if (ctx->prealloc_x != nullptr) {
+             ggml_vk_destroy_buffer(ctx->prealloc_x);
+         }
+@@ -13894,6 +13906,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
+         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
+         // Resize buffer
++        static size_t logged_y = 0;
++        ggml_vk_log_scratch("y", logged_y, ctx->prealloc_size_y);
+         if (ctx->prealloc_y != nullptr) {
+             ggml_vk_destroy_buffer(ctx->prealloc_y);
+         }
+@@ -13905,6 +13919,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
+         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(split_k_size: " << ctx->prealloc_size_split_k << ")");
+         // Resize buffer
++        static size_t logged_split_k = 0;
++        ggml_vk_log_scratch("split_k", logged_split_k, ctx->prealloc_size_split_k);
+         if (ctx->prealloc_split_k != nullptr) {
+             ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+         }
