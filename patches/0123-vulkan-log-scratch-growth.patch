@@ -1,7 +1,8 @@
 PS5LM: the Vulkan scratch buffers (prealloc_x/y/split_k) follow the context and are replaced by larger
 ones as a chat grows; on 2026-12-17 one of them ran the console's fixed memory pool out at ~172k tokens
 (3bit-262k). Each one's growth is logged (at 1.25x the size last logged, from 16 MiB), so the next
-out-of-memory names the buffer.
+out-of-memory names the buffer. Logged as a warning: the app runs the server at verbosity 3, which drops
+info lines from ggml.
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 index b74fe78..2372037 100644
@@ -16,7 +17,7 @@ index b74fe78..2372037 100644
 +// one's growth (when it reaches 1.25x the size last logged, from 16 MiB) so the next out-of-memory names it.
 +static void ggml_vk_log_scratch(const char * name, size_t & logged, size_t size) {
 +    if (size >= ((size_t) 16 << 20) && size >= logged + logged / 4) {
-+        GGML_LOG_INFO("ggml_vulkan: scratch %s grows to %.1f MiB\n", name, size / 1048576.0);
++        GGML_LOG_WARN("ggml_vulkan: scratch %s grows to %.1f MiB\n", name, size / 1048576.0);
 +        logged = size;
 +    }
 +}

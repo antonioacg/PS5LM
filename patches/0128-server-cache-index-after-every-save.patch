@@ -1,0 +1,191 @@
+PS5LM: the disk prompt cache's index (ps5lm_ckpt_manifest.bin) was written only at a clean exit (0112's
+persist_before_exit, the destructor), and at start every ps5lm_ckpt_* file it doesn't list is deleted. So a
+crash, an abort or a failed resume from rest mode lost every conversation saved since the last clean exit,
+0120's save after reading included; and on 2026-12-17 a start that found no index at all deleted all 13
+saved conversations. Now:
+- update(), which runs after every save and eviction, writes the index when the set of saved conversations
+  changed (an FNV-1a signature of the on-disk entries);
+- the index is written to a .tmp beside it and renamed over it, so an end mid-write keeps the old one;
+- a missing or unreadable index moves the unlisted files into orphans-<time>/ instead of deleting them
+  (an index made by another setup still sweeps them, as before).
+Mac (#162's tiny qwen4exp, cache0128/run-crash.sh): after kill -9 the next start restored the entry saved
+after reading (cache_n 185; before: 0, files swept); a start with the index deleted moved 5 files aside.
+
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index f148d18..71e5ec5 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1,5 +1,7 @@
+ #include "server-slot-sched.h"
+ 
++#include <ctime>
++
+ #include "common.h"
+ #include "ggml-backend.h"
+ #include "llama.h"
+@@ -923,20 +925,53 @@ server_prompt_cache::server_prompt_cache(
+                 }
+             }
+             std::unordered_set<std::string> keep_files;
++            bool index_present = false;
+             if (this->manifest_enabled_) {
++                std::error_code ex_ec;
++                index_present = std::filesystem::is_regular_file(
++                        std::filesystem::path(this->disk_dir) / "ps5lm_ckpt_manifest.bin", ex_ec);  // kPmf1ManifestName
+                 load_manifest(keep_files);
+             }
++            // PS5LM 0128: the sweep below deleted every saved conversation when the index was missing (2026-12-17:
++            // 13 entries lost after a failed resume from rest mode). A missing or unreadable index now moves the
++            // unlisted files into orphans-<time>/ (they keep their data and no longer collide with new saves);
++            // an index made by another setup still sweeps them, as before.
++            const bool move_aside = this->manifest_enabled_ && keep_files.empty() && (!index_present || manifest_corrupt_);
++            std::filesystem::path aside;
++            size_t n_aside = 0;
+             // Sweep ONLY unreferenced ps5lm_ckpt_* files (leave #159 sys_* files untouched).
+             ec.clear();
++            std::vector<std::filesystem::path> unlisted;
+             for (const auto & entry : std::filesystem::directory_iterator(this->disk_dir, ec)) {
+                 if (ec) {
+                     break;
+                 }
+                 const std::string name = entry.path().filename().string();
+                 if (name.rfind("ps5lm_ckpt_", 0) == 0 && keep_files.count(name) == 0) {
+-                    std::error_code rm_ec;
+-                    std::filesystem::remove(entry.path(), rm_ec);
++                    unlisted.push_back(entry.path());
++                }
++            }
++            for (const auto & path : unlisted) {
++                std::error_code rm_ec;
++                if (move_aside) {
++                    if (aside.empty()) {
++                        char stamp[32];
++                        const std::time_t now = std::time(nullptr);
++                        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
++                        aside = std::filesystem::path(this->disk_dir) / (std::string("orphans-") + stamp);
++                        std::filesystem::create_directories(aside, rm_ec);
++                    }
++                    std::filesystem::rename(path, aside / path.filename(), rm_ec);
++                    if (!rm_ec) {
++                        n_aside++;
++                        continue;
++                    }
+                 }
++                std::filesystem::remove(path, rm_ec);
++            }
++            if (n_aside > 0) {
++                SRV_WRN("prompt-cache: the index was %s: %zu saved files moved to %s instead of deleted\n",
++                        index_present ? "unreadable" : "missing", n_aside, aside.string().c_str());
+             }
+             if (this->limit_disk_size > 0 && !this->states.empty()) {
+                 evict_disk_for(0, /*protected_slot=*/-1);
+@@ -4728,6 +4763,10 @@ void server_prompt_cache::update() {
+     }
+     refresh_gauge_atomics();
+ 
++    // PS5LM 0128: keep the index current. It was written only at a clean exit, so a crash, an abort or a failed
++    // resume from rest mode lost every conversation saved since (0120's save after reading included).
++    maybe_save_manifest();
++
+     SRV_TRC(" - cache state: %zu prompts, RAM %.3f MiB + disk %.3f MiB (limits: RAM %.3f MiB, disk %.3f MiB, %zu tokens, %zu est)\n",
+             states.size(), ram_size() / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0),
+             limit_size / (1024.0 * 1024.0), limit_disk_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+@@ -4809,6 +4848,31 @@ struct pmf1_cursor {
+ 
+ }  // namespace
+ 
++void server_prompt_cache::maybe_save_manifest() {
++    if (!manifest_enabled_ || disk_disabled || disk_dir.empty()) {
++        return;
++    }
++    uint64_t sig = 1469598103934665603ull;   // FNV-1a over what the index would list
++    const auto mix = [&](uint64_t v) {
++        for (int i = 0; i < 8; i++) {
++            sig = (sig ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ull;
++        }
++    };
++    for (const auto & st : states) {
++        if (st.on_disk()) {
++            mix(st.id);
++            mix(st.disk_size());
++            mix((uint64_t) st.prompt.n_tokens());
++        }
++    }
++    if (sig == manifest_sig_) {
++        return;
++    }
++    if (save_manifest(nullptr)) {
++        manifest_sig_ = sig;
++    }
++}
++
+ bool server_prompt_cache::save_manifest(std::unordered_set<uint64_t> * persisted_ids) {
+     if (persisted_ids) {
+         persisted_ids->clear();
+@@ -5086,14 +5150,27 @@ bool server_prompt_cache::save_manifest(std::unordered_set<uint64_t> * persisted
+     const uint32_t crc = disk_crc32c(image.data(), image.size());
+     pmf1_append_pod(image, crc);
+ 
++    // PS5LM 0128: written beside the index, then renamed over it, so an end in the middle of the write leaves
++    // the previous index whole instead of a truncated one
++    const std::string tmp_path = manifest_path + ".tmp";
+     disk_stream_writer writer(64u << 10, /*channel=*/0, /*compute_hash=*/false);
+-    if (!writer.open(manifest_path)) {
++    if (!writer.open(tmp_path)) {
+         return false;
+     }
+     if (!writer.write(image.data(), image.size()) || !writer.finish()) {
+         writer.abort();
++        std::error_code rm_ec;
++        std::filesystem::remove(tmp_path, rm_ec);
+         return false;
+     }
++    {
++        std::error_code rn_ec;
++        std::filesystem::rename(tmp_path, manifest_path, rn_ec);
++        if (rn_ec) {
++            std::filesystem::remove(tmp_path, rn_ec);
++            return false;
++        }
++    }
+     if (persisted_ids) {
+         for (const auto & ss : ser_states) {
+             if (ss.st) {
+@@ -5117,6 +5194,7 @@ bool server_prompt_cache::load_manifest(std::unordered_set<std::string> & keep_f
+     }
+     const uintmax_t fsz = std::filesystem::file_size(manifest_path, ec);
+     if (ec || fsz < sizeof(pmf1_header) + sizeof(uint32_t) || fsz > (64ull << 20)) {
++        manifest_corrupt_ = true;
+         return false;
+     }
+ 
+@@ -5139,6 +5217,7 @@ bool server_prompt_cache::load_manifest(std::unordered_set<std::string> & keep_f
+     const uint32_t calc_crc = disk_crc32c(raw.data(), raw.size() - sizeof(footer_crc));
+     if (calc_crc != footer_crc) {
+         SRV_WRN("%s", "prompt-cache: PMF1 manifest CRC32C mismatch, invalidating stale disk cache\n");
++        manifest_corrupt_ = true;
+         return false;
+     }
+ 
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 16d5c12..adab7a5 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -497,6 +497,8 @@ struct server_prompt_cache {
+     server_disk_cache_metrics_snapshot snapshot_metrics() const;
+     void record_presave_result(bool saved, bool aborted, double react_ms);
+     bool save_manifest(std::unordered_set<uint64_t> * persisted_ids = nullptr);
++    // PS5LM 0128: write the index when the set of saved conversations changed since the last write
++    void maybe_save_manifest();
+ 
+     // the entries restored from the manifest name each LoRA by path and scale only:
+     // point them at the adapters loaded now (call once, after construction)
+@@ -670,6 +672,8 @@ struct server_prompt_cache {
+     std::condition_variable         spill_cv_;
+     std::atomic<size_t>             shadow_spill_launches_{ 0 };
+     bool                            manifest_enabled_ = false;
++    uint64_t                        manifest_sig_     = 0;     // 0128: what the index on disk lists
++    bool                            manifest_corrupt_ = false; // 0128: the index was there but unreadable
+     pmf1_fingerprint                manifest_fp_;
+     server_prompt_cache_metrics     metrics_;
+ };

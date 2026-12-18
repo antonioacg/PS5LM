@@ -1,0 +1,154 @@
+PS5LM: GGML_VK_GDN_F16_STATE=1 keeps the gated delta net scan's state in f16 registers while it computes
+in f32 (llama.cpp #20376's idea, closed unmerged: +5.6% pp512 on an 890M). The PS5 (no coopmat) runs the
+scalar scan, not the chunked one, and at head size 128 each lane holds 32 state values; in f16 they need
+half the registers, which may let more waves run. The state is rounded to f16 after every token, in a
+prompt and in a reply; the recurrent state in memory, and so the saved prompt caches, stay f32. Needs
+shaderFloat16 (the PS5 has it); unset, the pipelines are the stock ones. Mac (MoltenVK),
+test-backend-ops GATED_DELTA_NET against the CPU: 91/91 off; on, 65/91 within the 1e-7 error bound:
+the cases with a strong decay pass, long-memory ones (log-gate >= -0.05) give NMSE 1.4e-7 to 8e-7, and
+the stress cases (identical keys, weak decay, up to 257 tokens) 4.9e-6 to 5.4e-4. On, one line in the log
+says so.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c65d3c3..3a1d210 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4467,25 +4467,38 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             const bool use_clustered_reduce = device->subgroup_arithmetic && device->subgroup_clustered && need_partial_subgroup_reduce;
+             const bool use_subgroup_reduce = device->subgroup_arithmetic && !need_partial_subgroup_reduce;
+             const bool use_subgroup_ops = use_clustered_reduce || use_subgroup_reduce;
++            // PS5LM: GGML_VK_GDN_F16_STATE=1 keeps the scan's state shard in f16 registers and computes in f32
++            // (llama.cpp #20376's idea: fewer registers, more waves). It rounds the state to f16 at every token.
++            static const bool gdn_f16_state = [] {
++                const char * e = getenv("GGML_VK_GDN_F16_STATE");
++                return e != nullptr && atoi(e) != 0;
++            }();
++            const bool f16s = gdn_f16_state && device->fp16;
++            static std::atomic<bool> gdn_f16_logged{ false };
++            if (f16s && !gdn_f16_logged.exchange(true)) {
++                // WARN: the server's default verbosity drops ggml's INFO lines
++                GGML_LOG_WARN("ggml_vulkan: gated delta net state in f16 registers (GGML_VK_GDN_F16_STATE)\n");
++            }
+             size_t gdn_len;
+             const void * gdn_data;
+             if (use_clustered_reduce) {
+-                gdn_len = gated_delta_net_f32_len;
+-                gdn_data = (const void *)gated_delta_net_f32_data;
++                gdn_len = f16s ? gated_delta_net_f32_f16state_len : gated_delta_net_f32_len;
++                gdn_data = f16s ? (const void *)gated_delta_net_f32_f16state_data : (const void *)gated_delta_net_f32_data;
+             } else if (use_subgroup_reduce) {
+-                gdn_len = gated_delta_net_f32_nocluster_len;
+-                gdn_data = (const void *)gated_delta_net_f32_nocluster_data;
++                gdn_len = f16s ? gated_delta_net_f32_nocluster_f16state_len : gated_delta_net_f32_nocluster_len;
++                gdn_data = f16s ? (const void *)gated_delta_net_f32_nocluster_f16state_data : (const void *)gated_delta_net_f32_nocluster_data;
+             } else {
+-                gdn_len = gated_delta_net_f32_shmem_len;
+-                gdn_data = (const void *)gated_delta_net_f32_shmem_data;
++                gdn_len = f16s ? gated_delta_net_f32_shmem_f16state_len : gated_delta_net_f32_shmem_len;
++                gdn_data = f16s ? (const void *)gated_delta_net_f32_shmem_f16state_data : (const void *)gated_delta_net_f32_shmem_data;
+             }
+ 
+             const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column;
+             const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
+ 
+             for (uint32_t kda = 0; kda < 2; kda++) {
++                const std::string gdn_name = std::string(gdn_names[si][kda]) + (f16s ? "_f16state" : "");
+                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
+-                    gdn_names[si][kda], gdn_len, gdn_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
++                    gdn_name.c_str(), gdn_len, gdn_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
+                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index ad2ced7..cf3e4e9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -8,6 +8,10 @@
+ #if USE_SUBGROUP_ADD
+ #extension GL_KHR_shader_subgroup_arithmetic : enable
+ #endif
++#ifdef F16_STATE
++// PS5LM: the state shard in f16 registers, the arithmetic in f32 (llama.cpp #20376's idea)
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#endif
+ 
+ // Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
+ // so no bounds checking is needed.
+@@ -118,10 +122,17 @@ void main() {
+     const uint state_out_base      = (seq_id * H + head_id) * state_size;
+     const uint state_size_per_snap = state_size * H * n_seqs;
+ 
++#ifdef F16_STATE
++    float16_t s_shard[ROWS_PER_LANE];
++    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++        s_shard[r] = float16_t(data_state[state_in_base + col * S_V + row_index(r, lane)]);
++    }
++#else
+     FLOAT_TYPE s_shard[ROWS_PER_LANE];
+     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+         s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + row_index(r, lane)]);
+     }
++#endif
+ 
+     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
+     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
+@@ -161,7 +172,11 @@ void main() {
+ 
+         FLOAT_TYPE kv_shard = 0.0;
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++#ifdef F16_STATE
++            kv_shard += g_exp[r] * FLOAT_TYPE(s_shard[r]) * k_reg[r];
++#else
+             kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
++#endif
+         }
+         FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+ 
+@@ -169,8 +184,14 @@ void main() {
+ 
+         FLOAT_TYPE attn_partial = 0.0;
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++#ifdef F16_STATE
++            const FLOAT_TYPE s_new = g_exp[r] * FLOAT_TYPE(s_shard[r]) + k_reg[r] * delta_col;
++            s_shard[r] = float16_t(s_new);
++            attn_partial += s_new * q_reg[r];
++#else
+             s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+             attn_partial += s_shard[r] * q_reg[r];
++#endif
+         }
+         FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+ 
+@@ -185,7 +206,7 @@ void main() {
+             if (target_slot >= 0 && target_slot < int(K)) {
+                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                    data_dst[slot_base + col * S_V + row_index(r, lane)] = FLOAT_TYPE(s_shard[r]);
+                 }
+             }
+         }
+@@ -193,7 +214,7 @@ void main() {
+ 
+     if (K == 1u) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = FLOAT_TYPE(s_shard[r]);
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index b252c53..1804e17 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1130,6 +1130,10 @@ void process_shaders() {
+     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
+     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+     string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
++    // PS5LM: the same with the state shard in f16 registers (GGML_VK_GDN_F16_STATE)
++    string_to_spv("gated_delta_net_f32_f16state", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"F16_STATE", "1"}}));
++    string_to_spv("gated_delta_net_f32_nocluster_f16state", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"F16_STATE", "1"}}));
++    string_to_spv("gated_delta_net_f32_shmem_f16state", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"F16_STATE", "1"}}));
+ 
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
